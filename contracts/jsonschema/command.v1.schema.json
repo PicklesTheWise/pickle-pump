@@ -1,0 +1,24 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "picklepump.command.v1",
+  "title": "PicklePumpCommandV1",
+  "type": "object",
+  "required": ["version", "msg_type", "timestamp_ms", "payload"],
+  "properties": {
+    "version": {"const": "1.0"},
+    "msg_type": {"const": "command"},
+    "timestamp_ms": {"type": "integer", "minimum": 0},
+    "payload": {
+      "type": "object",
+      "required": ["target_rpm", "enable", "feed_mode", "ramp_rpm_per_sec"],
+      "properties": {
+        "target_rpm": {"type": "integer", "minimum": 0, "maximum": 4500},
+        "enable": {"type": "boolean"},
+        "feed_mode": {"type": "boolean"},
+        "ramp_rpm_per_sec": {"type": "integer", "minimum": 10, "maximum": 2500}
+      },
+      "additionalProperties": false
+    }
+  },
+  "additionalProperties": false
+}

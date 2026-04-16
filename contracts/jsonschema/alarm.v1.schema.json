@@ -1,0 +1,37 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "picklepump.alarm.v1",
+  "title": "PicklePumpAlarmV1",
+  "type": "object",
+  "required": ["version", "msg_type", "timestamp_ms", "payload"],
+  "properties": {
+    "version": {"const": "1.0"},
+    "msg_type": {"const": "alarm"},
+    "timestamp_ms": {"type": "integer", "minimum": 0},
+    "payload": {
+      "type": "object",
+      "required": ["code", "severity", "active", "ack_required"],
+      "properties": {
+        "code": {
+          "type": "string",
+          "enum": [
+            "overcurrent",
+            "stall",
+            "overtemp",
+            "undervoltage",
+            "sensor_fault",
+            "comms_timeout",
+            "invalid_config"
+          ]
+        },
+        "severity": {"type": "string", "enum": ["info", "warning", "critical"]},
+        "active": {"type": "boolean"},
+        "ack_required": {"type": "boolean"},
+        "ack_by": {"type": "string"},
+        "recovery_hint": {"type": "string"}
+      },
+      "additionalProperties": false
+    }
+  },
+  "additionalProperties": false
+}

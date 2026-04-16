@@ -1,0 +1,3 @@
+# Home Assistant discovery is intentionally not implemented in this project.
+# HA control and entities are owned by the main PickleReef controller.
+# Keep this file as a marker to avoid duplicate HA integration work.

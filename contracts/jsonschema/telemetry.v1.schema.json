@@ -1,0 +1,25 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "picklepump.telemetry.v1",
+  "title": "PicklePumpTelemetryV1",
+  "type": "object",
+  "required": ["version", "msg_type", "timestamp_ms", "payload"],
+  "properties": {
+    "version": {"const": "1.0"},
+    "msg_type": {"const": "telemetry"},
+    "timestamp_ms": {"type": "integer", "minimum": 0},
+    "payload": {
+      "type": "object",
+      "required": ["rpm", "current_a", "voltage_v", "temperature_c", "fault_mask"],
+      "properties": {
+        "rpm": {"type": "integer", "minimum": 0, "maximum": 5000},
+        "current_a": {"type": "number", "minimum": 0, "maximum": 30},
+        "voltage_v": {"type": "number", "minimum": 0, "maximum": 60},
+        "temperature_c": {"type": "number", "minimum": -20, "maximum": 140},
+        "fault_mask": {"type": "integer", "minimum": 0, "maximum": 65535}
+      },
+      "additionalProperties": false
+    }
+  },
+  "additionalProperties": false
+}
