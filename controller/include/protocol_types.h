@@ -10,7 +10,8 @@ enum class FaultBits : uint16_t {
     UnderVoltage = 1 << 3,
     SensorFault = 1 << 4,
     CommsTimeout = 1 << 5,
-    InvalidConfig = 1 << 6
+    InvalidConfig = 1 << 6,
+    DryRun = 1 << 7
 };
 
 struct PumpCommand {

@@ -46,18 +46,26 @@ static uint32_t g_lastUiUpdateMs = 0;
 static bool g_outputEnabled = false;
 
 static constexpr int PUMP_PWM_PIN = 22;
-static constexpr uint8_t PUMP_PWM_RES_BITS = 12;
-static constexpr uint32_t PUMP_PWM_FREQ_HZ = 5000;
-static constexpr uint32_t PUMP_PWM_MAX_COUNT = (1UL << PUMP_PWM_RES_BITS) - 1UL;
-static constexpr float PUMP_SOFTSTART_RISE_PERCENT_PER_SEC = 60.0f;
-static constexpr float PUMP_SOFTSTART_FALL_PERCENT_PER_SEC = 220.0f;
-static constexpr float PUMP_STARTUP_RAMP_TARGET_PERCENT = 30.0f;
-static constexpr uint32_t PUMP_STARTUP_RAMP_MS = 1000;
-static bool g_pumpWasEnabled = false;
-static uint32_t g_pumpLastUpdateMs = 0;
-static bool g_pumpStartupRampActive = false;
-static uint32_t g_pumpStartupRampStartMs = 0;
+static constexpr int PUMP_EN_PIN = 16;
+static constexpr int TACH_PIN = 21;
+static constexpr bool PUMP_EN_ACTIVE_HIGH = false;
+static constexpr bool PUMP_EN_DRIVE_ENABLED = (PUMP_EN_PIN != TACH_PIN);
+static constexpr uint8_t TACH_PULSES_PER_REV = 6;
+static constexpr uint32_t TACH_SAMPLE_WINDOW_MS = 250;
+static constexpr uint32_t TACH_SIGNAL_TIMEOUT_MS = 1200;
+static constexpr float TACH_RPM_FILTER_ALPHA = 0.22f;
+static constexpr uint8_t PUMP_PWM_RES_BITS_DEFAULT = 12;
+static constexpr uint32_t PUMP_PWM_FREQ_HZ_DEFAULT = 2000;
+
+static uint8_t g_pumpPwmResBits = PUMP_PWM_RES_BITS_DEFAULT;
+static uint32_t g_pumpPwmFreqHz = PUMP_PWM_FREQ_HZ_DEFAULT;
+static uint32_t g_pumpPwmMaxCount = (1UL << PUMP_PWM_RES_BITS_DEFAULT) - 1UL;
 static float g_pumpAppliedDutyPercent = 0.0f;
+static volatile uint32_t g_tachPulseCount = 0;
+static volatile uint32_t g_tachLastPulseUs = 0;
+static uint32_t g_tachLastSampleMs = 0;
+static float g_tachRpm = 0.0f;
+static float g_tachRpmFiltered = 0.0f;
 
 static constexpr uint32_t COLOR_BG_HEX = 0x07121C;
 static constexpr uint32_t COLOR_BG_GRAD_HEX = 0x0E2436;
@@ -94,6 +102,8 @@ static constexpr uint8_t TOUCH_I2C_ADDR = 0x15;
 static constexpr int TOUCH_SDA_PIN = 33;
 static constexpr int TOUCH_SCL_PIN = 32;
 static constexpr int TOUCH_RST_PIN = 25;
+static constexpr bool TOUCH_USES_UART0_PINS =
+    (TOUCH_SDA_PIN == 1 || TOUCH_SDA_PIN == 3 || TOUCH_SCL_PIN == 1 || TOUCH_SCL_PIN == 3);
 static bool g_touchReady = false;
 
 static bool g_powerOn = true;
@@ -126,6 +136,21 @@ static bool g_persistenceReady = false;
 static bool g_settingsDirty = false;
 static uint32_t g_settingsDirtySinceMs = 0;
 static constexpr uint32_t SETTINGS_SAVE_DEBOUNCE_MS = 1200;
+
+static constexpr uint8_t DRYRUN_DUTY_STEPS[] = {30, 40, 50, 60, 70, 80, 90, 100};
+static constexpr uint32_t DRYRUN_STEP_DURATION_MS = 10000;
+static constexpr uint32_t DRYRUN_FIRST_STEP_SPINUP_MS = 10000;
+static constexpr uint32_t DRYRUN_SAMPLE_PERIOD_MS = 100;
+static bool g_dryRunBaselineActive = false;
+static uint8_t g_dryRunStepIndex = 0;
+static uint32_t g_dryRunStepStartMs = 0;
+static uint32_t g_dryRunSamplePhaseStartMs = 0;
+static uint32_t g_dryRunLastSampleMs = 0;
+static bool g_dryRunWarmupAnnounced = false;
+static bool g_dryRunWarmupComplete = false;
+static float g_dryRunRpmSum = 0.0f;
+static uint32_t g_dryRunSampleCount = 0;
+static float g_dryRunAverages[sizeof(DRYRUN_DUTY_STEPS)] = {};
 
 enum class StatusLedMode : uint8_t {
     Off,
@@ -174,7 +199,19 @@ static void initPersistentSettings();
 static void markSettingsDirty();
 static void saveSettingsIfDue(uint32_t nowMs);
 static void initPumpPwm();
+static bool reconfigurePumpPwm(uint32_t freqHz, uint8_t resBits);
 static void applyPumpPwm();
+static void initTachInput();
+static void updateTachRpm(uint32_t nowMs);
+static void startDryRunBaseline();
+static void abortDryRunBaseline();
+static void serviceDryRunBaseline(uint32_t nowMs);
+static float interpolateRpmBaseline(uint8_t dutyPercent, const float *curve, size_t points);
+
+void IRAM_ATTR onTachPulse() {
+    g_tachPulseCount++;
+    g_tachLastPulseUs = static_cast<uint32_t>(micros());
+}
 
 static bool trySyncClockFromNumericEpoch(uint64_t rawTimeValue, const char *source) {
     if (rawTimeValue >= 1000000000000ULL) {
@@ -535,7 +572,8 @@ static bool wsSendJson(const JsonDocument &doc) {
 }
 
 static void sendHelloFrame() {
-    StaticJsonDocument<256> doc;
+    static DynamicJsonDocument doc(256);
+    doc.clear();
     doc["version"] = PROTOCOL_VERSION;
     doc["msg_type"] = "hello";
     doc["timestamp_ms"] = protocolTimestampMs();
@@ -560,7 +598,8 @@ static JsonObject beginModuleEnvelope(JsonDocument &doc, const char *type) {
 }
 
 static void sendModuleStatus(const char *reason = nullptr) {
-    StaticJsonDocument<1792> doc;
+    static DynamicJsonDocument doc(1792);
+    doc.clear();
     JsonObject payload = beginModuleEnvelope(doc, "status");
     payload["uptime_s"] = millis() / 1000;
 
@@ -602,6 +641,7 @@ static void sendModuleStatus(const char *reason = nullptr) {
     JsonObject runtime = pump.createNestedObject("runtime");
     runtime["output_enabled"] = g_outputEnabled;
     runtime["target_rpm"] = g_lastCmd.targetRpm;
+    runtime["measured_rpm"] = static_cast<uint32_t>(g_tachRpmFiltered + 0.5f);
     runtime["wifi_connected"] = (WiFi.status() == WL_CONNECTED);
     runtime["ws_connected"] = g_wsConnected;
 
@@ -638,8 +678,13 @@ static void sendModuleStatus(const char *reason = nullptr) {
     JsonArray sensors = pump.createNestedArray("sensors");
     JsonObject rpm = sensors.createNestedObject();
     rpm["label"] = "RPM";
-    rpm["value"] = g_telemetry.rpmEstimate;
+    rpm["value"] = static_cast<uint32_t>(g_tachRpmFiltered + 0.5f);
     rpm["unit"] = "rpm";
+
+    JsonObject targetRpm = sensors.createNestedObject();
+    targetRpm["label"] = "Target RPM";
+    targetRpm["value"] = g_telemetry.rpmEstimate;
+    targetRpm["unit"] = "rpm";
 
     JsonObject current = sensors.createNestedObject();
     current["label"] = "Current";
@@ -669,7 +714,8 @@ static void sendModuleStatus(const char *reason = nullptr) {
 }
 
 static void sendModuleConfig() {
-    StaticJsonDocument<768> doc;
+    static DynamicJsonDocument doc(768);
+    doc.clear();
     JsonObject payload = beginModuleEnvelope(doc, "config");
 
     JsonObject pump = payload.createNestedObject("pump");
@@ -685,7 +731,8 @@ static void sendModuleConfig() {
 }
 
 static void sendModuleManifest() {
-    StaticJsonDocument<900> doc;
+    static DynamicJsonDocument doc(900);
+    doc.clear();
     JsonObject payload = beginModuleEnvelope(doc, "module_manifest");
     payload["command_set"] = "reefnet.control.v1";
 
@@ -911,7 +958,8 @@ static void publishAlarmBit(const char *code, bool active) {
         return;
     }
 
-    StaticJsonDocument<320> doc;
+    static DynamicJsonDocument doc(320);
+    doc.clear();
     doc["version"] = PROTOCOL_VERSION;
     doc["msg_type"] = "alarm";
     doc["timestamp_ms"] = protocolTimestampMs();
@@ -947,12 +995,14 @@ static void publishAlarmsIfChanged() {
 }
 
 static void publishTelemetryWs() {
-    StaticJsonDocument<320> doc;
+    static DynamicJsonDocument doc(320);
+    doc.clear();
     doc["version"] = PROTOCOL_VERSION;
     doc["msg_type"] = "telemetry";
     doc["timestamp_ms"] = protocolTimestampMs();
     JsonObject payload = doc.createNestedObject("payload");
-    payload["rpm"] = g_telemetry.rpmEstimate;
+    payload["rpm"] = static_cast<uint32_t>(g_tachRpmFiltered + 0.5f);
+    payload["target_rpm"] = g_telemetry.rpmEstimate;
     payload["current_a"] = g_telemetry.currentA;
     payload["voltage_v"] = g_telemetry.voltageV;
     payload["temperature_c"] = g_telemetry.tempC;
@@ -990,7 +1040,8 @@ static void applyInboundCommandJson(JsonObjectConst payload) {
 }
 
 static void handleWebSocketText(const uint8_t *payload, size_t length) {
-    StaticJsonDocument<1536> doc;
+    static DynamicJsonDocument doc(1536);
+    doc.clear();
     const DeserializationError err = deserializeJson(doc, payload, length);
     if (err) {
         Serial.printf("[WS] JSON parse error len=%u err=%s\n", static_cast<unsigned>(length), err.c_str());
@@ -1082,6 +1133,133 @@ static uint8_t clampPercent(uint8_t value, uint8_t minV, uint8_t maxV) {
     if (value < minV) return minV;
     if (value > maxV) return maxV;
     return value;
+}
+
+static void startDryRunBaseline() {
+    g_remoteCommandActive = false;
+    g_feedActive = false;
+    g_powerOn = true;
+    g_dryRunBaselineActive = true;
+    g_dryRunStepIndex = 0;
+    g_dryRunRpmSum = 0.0f;
+    g_dryRunSampleCount = 0;
+    g_dryRunStepStartMs = millis();
+    g_dryRunSamplePhaseStartMs = g_dryRunStepStartMs;
+    g_dryRunLastSampleMs = g_dryRunStepStartMs;
+    g_dryRunWarmupAnnounced = false;
+    g_dryRunWarmupComplete = false;
+    for (size_t i = 0; i < sizeof(DRYRUN_DUTY_STEPS); ++i) {
+        g_dryRunAverages[i] = 0.0f;
+    }
+
+    g_speedPercent = DRYRUN_DUTY_STEPS[0];
+    Serial.println("[CAL] Baseline capture started");
+    Serial.println("[CAL] Averaging measured RPM for 10s per duty step");
+    Serial.println("[CAL] 30% duty has extra 10s spin-up before averaging");
+    Serial.println("[CAL] Duty,RPM_Avg");
+}
+
+static void abortDryRunBaseline() {
+    if (!g_dryRunBaselineActive) {
+        return;
+    }
+    g_dryRunBaselineActive = false;
+    g_powerOn = false;
+    Serial.println("[CAL] Baseline capture aborted");
+}
+
+static void serviceDryRunBaseline(uint32_t nowMs) {
+    if (!g_dryRunBaselineActive) {
+        return;
+    }
+
+    if (g_dryRunStepIndex == 0 && !g_dryRunWarmupComplete) {
+        if ((nowMs - g_dryRunStepStartMs) < DRYRUN_FIRST_STEP_SPINUP_MS) {
+            if (!g_dryRunWarmupAnnounced) {
+                g_dryRunWarmupAnnounced = true;
+                Serial.println("[CAL] 30% spin-up warmup in progress (10s)");
+            }
+            return;
+        }
+
+        // Start a clean sampling window right after warmup to guarantee 30% is measured.
+        g_dryRunWarmupComplete = true;
+        g_dryRunSamplePhaseStartMs = nowMs;
+        g_dryRunLastSampleMs = nowMs;
+        g_dryRunRpmSum = 0.0f;
+        g_dryRunSampleCount = 0;
+        Serial.println("[CAL] 30% sampling window started");
+    }
+
+    if ((nowMs - g_dryRunLastSampleMs) >= DRYRUN_SAMPLE_PERIOD_MS) {
+        g_dryRunLastSampleMs = nowMs;
+        g_dryRunRpmSum += g_tachRpmFiltered;
+        g_dryRunSampleCount++;
+    }
+
+    if ((nowMs - g_dryRunSamplePhaseStartMs) < DRYRUN_STEP_DURATION_MS) {
+        return;
+    }
+
+    const float avgRpm = (g_dryRunSampleCount > 0) ? (g_dryRunRpmSum / static_cast<float>(g_dryRunSampleCount)) : 0.0f;
+    const uint8_t duty = DRYRUN_DUTY_STEPS[g_dryRunStepIndex];
+    g_dryRunAverages[g_dryRunStepIndex] = avgRpm;
+    Serial.printf("[CAL] samples=%lu duty=%u\n", static_cast<unsigned long>(g_dryRunSampleCount), static_cast<unsigned>(duty));
+    Serial.printf("[CAL] %u,%.1f\n", static_cast<unsigned>(duty), static_cast<double>(avgRpm));
+
+    g_dryRunStepIndex++;
+    if (g_dryRunStepIndex >= sizeof(DRYRUN_DUTY_STEPS)) {
+        Serial.println("[CAL] Baseline complete");
+        Serial.println("[CAL] Final table (Duty,RPM_Avg)");
+        for (size_t i = 0; i < sizeof(DRYRUN_DUTY_STEPS); ++i) {
+            Serial.printf("[CAL] %u,%.1f\n", static_cast<unsigned>(DRYRUN_DUTY_STEPS[i]), static_cast<double>(g_dryRunAverages[i]));
+        }
+        g_dryRunBaselineActive = false;
+        g_powerOn = false;
+        return;
+    }
+
+    g_speedPercent = DRYRUN_DUTY_STEPS[g_dryRunStepIndex];
+    g_dryRunStepStartMs = nowMs;
+    g_dryRunSamplePhaseStartMs = nowMs;
+    g_dryRunLastSampleMs = nowMs;
+    g_dryRunWarmupAnnounced = false;
+    g_dryRunWarmupComplete = (g_dryRunStepIndex != 0);
+    g_dryRunRpmSum = 0.0f;
+    g_dryRunSampleCount = 0;
+}
+
+static float interpolateRpmBaseline(uint8_t dutyPercent, const float *curve, size_t points) {
+    if (curve == nullptr || points == 0 || points != sizeof(DRYRUN_DUTY_STEPS)) {
+        return 0.0f;
+    }
+
+    if (dutyPercent <= DRYRUN_DUTY_STEPS[0]) {
+        return curve[0];
+    }
+    if (dutyPercent >= DRYRUN_DUTY_STEPS[points - 1]) {
+        return curve[points - 1];
+    }
+
+    for (size_t i = 1; i < points; ++i) {
+        const uint8_t loDuty = DRYRUN_DUTY_STEPS[i - 1];
+        const uint8_t hiDuty = DRYRUN_DUTY_STEPS[i];
+        if (dutyPercent > hiDuty) {
+            continue;
+        }
+
+        const float loRpm = curve[i - 1];
+        const float hiRpm = curve[i];
+        const float span = static_cast<float>(hiDuty - loDuty);
+        if (span <= 0.0f) {
+            return hiRpm;
+        }
+
+        const float t = static_cast<float>(dutyPercent - loDuty) / span;
+        return loRpm + ((hiRpm - loRpm) * t);
+    }
+
+    return curve[points - 1];
 }
 
 static bool touchReadRegister(uint8_t reg, uint8_t *buffer, size_t len) {
@@ -1297,8 +1475,13 @@ static void initDisplay() {
     digitalWrite(TOUCH_RST_PIN, HIGH);
     delay(50);
 
-    Wire.begin(TOUCH_SDA_PIN, TOUCH_SCL_PIN, 400000);
-    g_touchReady = true;
+    if (TACH_PIN == TOUCH_SDA_PIN || TACH_PIN == TOUCH_SCL_PIN) {
+        g_touchReady = false;
+        Serial.printf("[TOUCH] disabled due to tach pin conflict on gpio=%d\n", TACH_PIN);
+    } else {
+        Wire.begin(TOUCH_SDA_PIN, TOUCH_SCL_PIN, 400000);
+        g_touchReady = true;
+    }
 
     g_touchIndev = lv_indev_create();
     lv_indev_set_type(g_touchIndev, LV_INDEV_TYPE_POINTER);
@@ -1361,7 +1544,7 @@ static void initUi() {
     lv_obj_align(g_statusLabel, LV_ALIGN_TOP_LEFT, 0, 2);
 
     g_wifiLabel = lv_label_create(mainCard);
-    lv_label_set_text(g_wifiLabel, "WiFi: --");
+    lv_label_set_text(g_wifiLabel, "RPM: --");
     lv_obj_set_style_text_color(g_wifiLabel, lv_color_hex(COLOR_TEXT_MUTED_HEX), LV_PART_MAIN);
     lv_obj_align(g_wifiLabel, LV_ALIGN_TOP_RIGHT, 0, 2);
 
@@ -1602,16 +1785,8 @@ static void updateUi() {
     );
 
     if (g_wifiLabel != nullptr) {
-        if (PICKLE_WIFI_SSID[0] == '\0') {
-            lv_label_set_text(g_wifiLabel, "WiFi: UNCONFIGURED");
-        } else if (WiFi.status() == WL_CONNECTED) {
-            snprintf(line, sizeof(line), "WiFi: %ddBm", static_cast<int>(WiFi.RSSI()));
-            lv_label_set_text(g_wifiLabel, line);
-        } else if (g_wifiConnectInProgress) {
-            lv_label_set_text(g_wifiLabel, "WiFi: CONNECTING");
-        } else {
-            lv_label_set_text(g_wifiLabel, "WiFi: DISCONNECTED");
-        }
+        snprintf(line, sizeof(line), "RPM: %u", static_cast<unsigned>(g_tachRpmFiltered + 0.5f));
+        lv_label_set_text(g_wifiLabel, line);
     }
 
     snprintf(line, sizeof(line), "RPM: %u", static_cast<unsigned>(g_telemetry.rpmEstimate));
@@ -1763,61 +1938,108 @@ static void updateTelemetry() {
         g_telemetry.faultMask |= static_cast<uint16_t>(FaultBits::UnderVoltage);
         g_outputEnabled = false;
     }
+
 }
 
 static void initPumpPwm() {
-    ledcAttach(PUMP_PWM_PIN, PUMP_PWM_FREQ_HZ, PUMP_PWM_RES_BITS);
-    ledcWrite(PUMP_PWM_PIN, 0);
-    Serial.printf("[PWM] gpio=%d freq=%luHz res=%ubit\n", PUMP_PWM_PIN, static_cast<unsigned long>(PUMP_PWM_FREQ_HZ), PUMP_PWM_RES_BITS);
+    g_pumpAppliedDutyPercent = 0.0f;
+    if (PUMP_EN_DRIVE_ENABLED) {
+        pinMode(PUMP_EN_PIN, OUTPUT);
+        digitalWrite(PUMP_EN_PIN, PUMP_EN_ACTIVE_HIGH ? LOW : HIGH);
+    }
+    if (!reconfigurePumpPwm(g_pumpPwmFreqHz, g_pumpPwmResBits)) {
+        Serial.println("[PWM] initial attach failed");
+    }
+    if (PUMP_EN_DRIVE_ENABLED) {
+        Serial.printf("[EN] gpio=%d active_%s\n", PUMP_EN_PIN, PUMP_EN_ACTIVE_HIGH ? "high" : "low");
+    } else {
+        Serial.printf("[EN] disabled due to tach conflict on gpio=%d\n", PUMP_EN_PIN);
+    }
+}
+
+static void initTachInput() {
+    pinMode(TACH_PIN, INPUT_PULLUP);
+    attachInterrupt(digitalPinToInterrupt(TACH_PIN), onTachPulse, FALLING);
+    g_tachLastSampleMs = millis();
+    g_tachRpmFiltered = 0.0f;
+    Serial.printf("[TACH] gpio=%d ppr=%u\n", TACH_PIN, static_cast<unsigned>(TACH_PULSES_PER_REV));
+}
+
+static void updateTachRpm(uint32_t nowMs) {
+    if ((nowMs - g_tachLastSampleMs) < TACH_SAMPLE_WINDOW_MS) {
+        const uint32_t lastPulseUs = g_tachLastPulseUs;
+        const uint32_t nowUs = static_cast<uint32_t>(micros());
+        if (lastPulseUs != 0U && static_cast<uint32_t>(nowUs - lastPulseUs) > (TACH_SIGNAL_TIMEOUT_MS * 1000UL)) {
+            g_tachRpm = 0.0f;
+            g_tachRpmFiltered = 0.0f;
+        }
+        return;
+    }
+
+    uint32_t pulses = 0;
+    uint32_t lastPulseUs = 0;
+    noInterrupts();
+    pulses = g_tachPulseCount;
+    g_tachPulseCount = 0;
+    lastPulseUs = g_tachLastPulseUs;
+    interrupts();
+
+    const uint32_t elapsedMs = nowMs - g_tachLastSampleMs;
+    g_tachLastSampleMs = nowMs;
+
+    if (pulses == 0U) {
+        const uint32_t nowUs = static_cast<uint32_t>(micros());
+        if (lastPulseUs != 0U && static_cast<uint32_t>(nowUs - lastPulseUs) > (TACH_SIGNAL_TIMEOUT_MS * 1000UL)) {
+            g_tachRpm = 0.0f;
+            g_tachRpmFiltered = 0.0f;
+        }
+        return;
+    }
+
+    const float pulsesPerMs = static_cast<float>(pulses) / static_cast<float>(elapsedMs);
+    g_tachRpm = (pulsesPerMs * 60000.0f) / static_cast<float>(TACH_PULSES_PER_REV);
+    if (g_tachRpmFiltered <= 0.0f || g_tachRpm <= 0.0f) {
+        g_tachRpmFiltered = g_tachRpm;
+    } else {
+        g_tachRpmFiltered += TACH_RPM_FILTER_ALPHA * (g_tachRpm - g_tachRpmFiltered);
+    }
+}
+
+static bool reconfigurePumpPwm(uint32_t freqHz, uint8_t resBits) {
+    const uint32_t clampedFreqHz = static_cast<uint32_t>(constrain(static_cast<int32_t>(freqHz), static_cast<int32_t>(100), static_cast<int32_t>(20000)));
+    const uint8_t clampedResBits = static_cast<uint8_t>(constrain(static_cast<int32_t>(resBits), static_cast<int32_t>(8), static_cast<int32_t>(15)));
+
+    if (!ledcAttach(PUMP_PWM_PIN, clampedFreqHz, clampedResBits)) {
+        return false;
+    }
+
+    g_pumpPwmFreqHz = clampedFreqHz;
+    g_pumpPwmResBits = clampedResBits;
+    g_pumpPwmMaxCount = (1UL << g_pumpPwmResBits) - 1UL;
+
+    const uint32_t dutyPercent = static_cast<uint32_t>(constrain(g_pumpAppliedDutyPercent, 0.0f, 100.0f));
+    const uint32_t dutyCounts = (dutyPercent * g_pumpPwmMaxCount) / 100UL;
+    ledcWrite(PUMP_PWM_PIN, dutyCounts);
+
+    Serial.printf("[PWM] gpio=%d freq=%luHz res=%ubit\n", PUMP_PWM_PIN, static_cast<unsigned long>(g_pumpPwmFreqHz), g_pumpPwmResBits);
+    return true;
 }
 
 static void applyPumpPwm() {
-    const uint32_t nowMs = millis();
-    if (g_pumpLastUpdateMs == 0U) {
-        g_pumpLastUpdateMs = nowMs;
-    }
-    const float dtSec = static_cast<float>(nowMs - g_pumpLastUpdateMs) / 1000.0f;
-    g_pumpLastUpdateMs = nowMs;
-
-    if (g_outputEnabled && !g_pumpWasEnabled) {
-        g_pumpAppliedDutyPercent = 0.0f;
-        g_pumpStartupRampActive = true;
-        g_pumpStartupRampStartMs = nowMs;
-    }
-    if (!g_outputEnabled) {
-        g_pumpStartupRampActive = false;
-    }
-    g_pumpWasEnabled = g_outputEnabled;
-
     float commandedDutyPercent = 0.0f;
-    if (g_outputEnabled && g_config.limits.maxRpm > 0) {
-        commandedDutyPercent = (static_cast<float>(g_lastCmd.targetRpm) * 100.0f) / static_cast<float>(g_config.limits.maxRpm);
+    if (g_outputEnabled) {
+        commandedDutyPercent = static_cast<float>(g_speedPercent);
         commandedDutyPercent = constrain(commandedDutyPercent, 0.0f, static_cast<float>(g_config.limits.maxDutyPercent));
     }
 
-    float targetDutyPercent = commandedDutyPercent;
-    if (g_pumpStartupRampActive && commandedDutyPercent > 0.0f) {
-        const uint32_t startupElapsedMs = nowMs - g_pumpStartupRampStartMs;
-        if (startupElapsedMs >= PUMP_STARTUP_RAMP_MS) {
-            g_pumpStartupRampActive = false;
-        } else {
-            const float startupProgress = static_cast<float>(startupElapsedMs) / static_cast<float>(PUMP_STARTUP_RAMP_MS);
-            const float startupRampDutyPercent = PUMP_STARTUP_RAMP_TARGET_PERCENT * startupProgress;
-            // During startup, follow a fixed 0 -> 30% ramp before handing off to commanded speed.
-            targetDutyPercent = min(commandedDutyPercent, startupRampDutyPercent);
-        }
-    }
-
-    const float riseStep = PUMP_SOFTSTART_RISE_PERCENT_PER_SEC * dtSec;
-    const float fallStep = PUMP_SOFTSTART_FALL_PERCENT_PER_SEC * dtSec;
-    if (g_pumpAppliedDutyPercent < targetDutyPercent) {
-        g_pumpAppliedDutyPercent = min(g_pumpAppliedDutyPercent + riseStep, targetDutyPercent);
-    } else {
-        g_pumpAppliedDutyPercent = max(g_pumpAppliedDutyPercent - fallStep, targetDutyPercent);
-    }
+    g_pumpAppliedDutyPercent = commandedDutyPercent;
 
     const uint32_t dutyPercent = static_cast<uint32_t>(constrain(g_pumpAppliedDutyPercent, 0.0f, 100.0f));
-    const uint32_t dutyCounts = (dutyPercent * PUMP_PWM_MAX_COUNT) / 100UL;
+    const uint32_t dutyCounts = (dutyPercent * g_pumpPwmMaxCount) / 100UL;
+    if (PUMP_EN_DRIVE_ENABLED) {
+        const bool enOn = g_outputEnabled && (dutyCounts > 0UL);
+        digitalWrite(PUMP_EN_PIN, enOn ? (PUMP_EN_ACTIVE_HIGH ? HIGH : LOW) : (PUMP_EN_ACTIVE_HIGH ? LOW : HIGH));
+    }
     ledcWrite(PUMP_PWM_PIN, dutyCounts);
 }
 
@@ -1825,9 +2047,15 @@ static void setStatusLedColor(bool redOn, bool greenOn, bool blueOn) {
 #if defined(BOARD_HAS_RGB_LED) && defined(RGB_LED_R) && defined(RGB_LED_G) && defined(RGB_LED_B)
     const uint8_t onLevel = (RGB_LED_ACTIVE_LOW != 0) ? LOW : HIGH;
     const uint8_t offLevel = (RGB_LED_ACTIVE_LOW != 0) ? HIGH : LOW;
-    digitalWrite(RGB_LED_R, redOn ? onLevel : offLevel);
-    digitalWrite(RGB_LED_G, greenOn ? onLevel : offLevel);
-    digitalWrite(RGB_LED_B, blueOn ? onLevel : offLevel);
+    if (TACH_PIN != RGB_LED_R && PUMP_EN_PIN != RGB_LED_R) {
+        digitalWrite(RGB_LED_R, redOn ? onLevel : offLevel);
+    }
+    if (TACH_PIN != RGB_LED_G && PUMP_EN_PIN != RGB_LED_G) {
+        digitalWrite(RGB_LED_G, greenOn ? onLevel : offLevel);
+    }
+    if (TACH_PIN != RGB_LED_B && PUMP_EN_PIN != RGB_LED_B) {
+        digitalWrite(RGB_LED_B, blueOn ? onLevel : offLevel);
+    }
 #else
     (void)redOn;
     (void)greenOn;
@@ -1854,10 +2082,25 @@ static StatusLedMode determineStatusLedMode() {
 
 static void initStatusLed() {
 #if defined(BOARD_HAS_RGB_LED) && defined(RGB_LED_R) && defined(RGB_LED_G) && defined(RGB_LED_B)
-    pinMode(RGB_LED_R, OUTPUT);
-    pinMode(RGB_LED_G, OUTPUT);
-    pinMode(RGB_LED_B, OUTPUT);
+    if (TACH_PIN != RGB_LED_R && PUMP_EN_PIN != RGB_LED_R) {
+        pinMode(RGB_LED_R, OUTPUT);
+    }
+    if (TACH_PIN != RGB_LED_G && PUMP_EN_PIN != RGB_LED_G) {
+        pinMode(RGB_LED_G, OUTPUT);
+    }
+    if (TACH_PIN != RGB_LED_B && PUMP_EN_PIN != RGB_LED_B) {
+        pinMode(RGB_LED_B, OUTPUT);
+    }
     Serial.printf("[LED] RGB pins R=%d G=%d B=%d active_low=%d\n", RGB_LED_R, RGB_LED_G, RGB_LED_B, RGB_LED_ACTIVE_LOW);
+    if (TACH_PIN == RGB_LED_R || PUMP_EN_PIN == RGB_LED_R) {
+        Serial.printf("[LED] Red channel disabled, pin reassigned (tach=%d en=%d)\n", TACH_PIN, PUMP_EN_PIN);
+    }
+    if (TACH_PIN == RGB_LED_G || PUMP_EN_PIN == RGB_LED_G) {
+        Serial.printf("[LED] Green channel disabled, pin reassigned (tach=%d en=%d)\n", TACH_PIN, PUMP_EN_PIN);
+    }
+    if (TACH_PIN == RGB_LED_B || PUMP_EN_PIN == RGB_LED_B) {
+        Serial.printf("[LED] Blue channel disabled, pin reassigned (tach=%d en=%d)\n", TACH_PIN, PUMP_EN_PIN);
+    }
     setStatusLedColor(false, false, false);
 #endif
 }
@@ -1889,6 +2132,8 @@ static void publishTelemetry() {
     Serial.print("TEL v1.0 ts=");
     Serial.print(g_telemetry.tsMs);
     Serial.print(" rpm=");
+    Serial.print(static_cast<uint32_t>(g_tachRpmFiltered + 0.5f));
+    Serial.print(" target_rpm=");
     Serial.print(g_telemetry.rpmEstimate);
     Serial.print(" i=");
     Serial.print(g_telemetry.currentA, 2);
@@ -1900,14 +2145,19 @@ static void publishTelemetry() {
     Serial.println(g_telemetry.faultMask, HEX);
 
     const uint32_t now = millis();
+    publishTelemetryWs();
+    publishAlarmsIfChanged();
+
     if (g_wsConnected && (now - g_lastModuleStatusTxMs) >= STATUS_HEARTBEAT_MS) {
         sendModuleStatus("heartbeat");
     }
 }
 
 void setup() {
-    Serial.begin(SERIAL_BAUD);
-    delay(200);
+    if (!TOUCH_USES_UART0_PINS) {
+        Serial.begin(SERIAL_BAUD);
+        delay(200);
+    }
 
     // Keep schedule evaluation deterministic using UTC source from ReefNet sent_at/timestamp_ms.
     setenv("TZ", "UTC0", 1);
@@ -1930,6 +2180,7 @@ void setup() {
     g_lastAlarmMask = g_telemetry.faultMask;
 
     initPumpPwm();
+    initTachInput();
     initStatusLed();
 
     Serial.println("Pickle Pump controller booted");
@@ -1947,20 +2198,34 @@ void loop() {
     g_wsClient.loop();
 
     // Temporary serial ingress until network command path is wired.
-    if (Serial.available() > 0) {
-        const String line = Serial.readStringUntil('\n');
-        if (line.startsWith("SET_RPM ")) {
+    if (TACH_PIN != 3 && Serial.available() > 0) {
+        String line = Serial.readStringUntil('\n');
+        line.trim();
+        if (line.length() == 0) {
+            // Ignore blank lines from terminal clients.
+        } else if (line.startsWith("SET_PWM ")) {
+            const uint8_t duty = clampPercent(static_cast<uint8_t>(line.substring(8).toInt()), 30, 100);
+            g_remoteCommandActive = false;
+            g_feedActive = false;
+            g_speedPercent = duty;
+            g_powerOn = true;
+            Serial.printf("[PWM] duty command set to %u%%\n", static_cast<unsigned>(g_speedPercent));
+        } else if (line.equalsIgnoreCase("CALIBRATE_BASELINE") || line.equalsIgnoreCase("DRYRUN_BASELINE")) {
+            startDryRunBaseline();
+        } else if (line.equalsIgnoreCase("CALIBRATE_ABORT") || line.equalsIgnoreCase("DRYRUN_ABORT")) {
+            abortDryRunBaseline();
+        } else if (line.startsWith("SET_RPM ")) {
             const uint16_t rpm = static_cast<uint16_t>(line.substring(8).toInt());
             const uint32_t percent = (static_cast<uint32_t>(rpm) * 100UL) / g_config.limits.maxRpm;
             g_speedPercent = clampPercent(static_cast<uint8_t>(percent), 30, 100);
             g_powerOn = true;
             markSettingsDirty();
         }
-        if (line.startsWith("STOP")) {
+        else if (line.startsWith("STOP")) {
             g_powerOn = false;
             markSettingsDirty();
         }
-        if (line.startsWith("FEED ")) {
+        else if (line.startsWith("FEED ")) {
             const uint8_t mins = clampPercent(static_cast<uint8_t>(line.substring(5).toInt()), 1, 30);
             g_feedDurationMin = mins;
             startFeedMode(mins);
@@ -1986,7 +2251,7 @@ void loop() {
             cmd.tsMs = now;
             cmd.targetRpm = targetRpm;
             cmd.feedMode = g_feedActive ? 1 : 0;
-            cmd.enable = (targetRpm > 0) ? 1 : 0;
+            cmd.enable = (commandPercent > 0U) ? 1 : 0;
             validateAndApplyCommand(cmd);
         }
 
@@ -1995,6 +2260,8 @@ void loop() {
 
     updateTelemetry();
     applyPumpPwm();
+    updateTachRpm(now);
+    serviceDryRunBaseline(now);
 
     if ((now - g_lastTelemetryTxMs) >= g_config.telemetryPeriodMs) {
         publishTelemetry();
