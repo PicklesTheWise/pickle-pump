@@ -27,3 +27,6 @@ Client sends:
 ## Security
 - Optional bearer token in Authorization header.
 - Run on trusted local network or behind TLS-terminating gateway.
+
+## Implementation Inventory
+- See websocket-message-inventory.md for a code-derived send/receive matrix and current interoperability gaps.

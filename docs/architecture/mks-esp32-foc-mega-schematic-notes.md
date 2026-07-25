@@ -141,7 +141,7 @@ Not guaranteed by schematic alone:
 3. Keep `M_EN` low at boot and validate ADC readings for `CS0_A`, `CS0_B`, `VIN_MEA`.
 4. Enable gate stage and command very low open-loop target first.
 5. Confirm phase outputs at J2 with scope before loaded motor tests.
-6. Add hard software cutoffs for overcurrent, overvoltage, undervoltage, and overtemp before sustained runs.
+6. Add hard software cutoffs for overcurrent, overvoltage, and overtemp before sustained runs. Undervoltage protection may be delegated to UPS where present.
 
 ## 9. Related files
 

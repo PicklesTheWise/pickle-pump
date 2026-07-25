@@ -1,7 +1,7 @@
 # Explicit Fault Model
 
 ## Fault Classes
-- Electrical: overcurrent, undervoltage, reverse polarity event.
+- Electrical: overcurrent, reverse polarity event. Undervoltage protection is handled externally by UPS and is not emitted by controller alarms.
 - Mechanical: stall or abnormal drag.
 - Thermal: controller or motor overtemperature.
 - Sensor: ADC out-of-range, disconnected probe, invalid calibration.

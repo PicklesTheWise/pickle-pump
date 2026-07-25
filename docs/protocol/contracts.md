@@ -21,7 +21,7 @@ All payloads are wrapped as:
 - overcurrent
 - stall
 - overtemp
-- undervoltage
+- undervoltage (deprecated for controller emissions; retained as legacy-compatible code)
 - sensor_fault
 - comms_timeout
 - invalid_config
